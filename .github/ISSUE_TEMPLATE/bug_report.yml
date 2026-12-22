@@ -1,0 +1,25 @@
+name: Bug Report
+description: Report a Win32 typing, DPI, focus, or UI issue in TypeTray
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: env
+    attributes:
+      label: Windows Version & Display Scaling
+      placeholder: e.g. Windows 11 23H2, 150% DPI scaling
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction Steps
+      description: Target app/browser, text type (single-line / multi-line / CJK / emoji), and exact steps.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Expected vs. Actual Behavior
+    validations:
+      required: true

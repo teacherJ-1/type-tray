@@ -1,0 +1,39 @@
+﻿name: Build & Verify
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Build binaries and verification programs
+        shell: pwsh
+        run: .\scripts\build.ps1 -OutDir dist -IncludeTests
+      - name: Run tray regression suite
+        shell: pwsh
+        run: |
+          .\build-tests\VerifyTrayRevision.exe
+          if ($LASTEXITCODE -ne 0) { throw "Tray verification failed with $LASTEXITCODE" }
+      - name: Smoke test CLI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          .\dist\keyboard-text.exe --help
+          if ($LASTEXITCODE -ne 0) { throw "CLI help failed with $LASTEXITCODE" }
+          .\dist\keyboard-text.exe invalid argument 2>&1 | Out-Host
+          if ($LASTEXITCODE -ne 2) { throw "Invalid arguments returned $LASTEXITCODE instead of 2" }
+          exit 0
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: TypeTray-windows
+          path: |
+            dist/TypeTray.exe
+            dist/keyboard-text.exe
+            dist/SHA256SUMS.txt

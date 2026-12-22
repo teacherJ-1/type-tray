@@ -1,0 +1,20 @@
+# Build outputs
+dist/
+build/
+build-tests/
+bin/
+obj/
+*.exe
+*.pdb
+*.dll
+
+# Local test logs
+*.log
+input-e2e*.txt
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vs/
+.vscode/
+.idea/
