@@ -3,6 +3,9 @@ using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
+
+internal enum MouseInputKind { LeftDown, LeftClick, RightDown, OtherButtonDown }
+
 internal sealed class MouseClickWatcher : IDisposable
 {
     private const int LowLevelMouseHook = 14;
@@ -11,15 +14,20 @@ internal sealed class MouseClickWatcher : IDisposable
     private const int RightButtonDown = 0x0204;
     private const int MiddleButtonDown = 0x0207;
     private const int XButtonDown = 0x020B;
+    private const uint LlmhfInjected = 0x00000001;
+    private const uint LlmhfLowerIlInjected = 0x00000002;
     private const uint RootAncestor = 2;
+    private const uint MonitorDefaultToNearest = 2;
+    private const int MdtEffectiveDpi = 0;
+
     private Point downPoint;
     private bool hasDownPoint;
 
-    private readonly Action<bool, Point> onMouseInput;
+    private readonly Action<MouseInputKind, Point> onMouseInput;
     private readonly HookCallback callback;
     private IntPtr hook;
 
-    internal MouseClickWatcher(Action<bool, Point> onMouseInput)
+    internal MouseClickWatcher(Action<MouseInputKind, Point> onMouseInput)
     {
         this.onMouseInput = onMouseInput;
         callback = OnMouseEvent;
@@ -41,9 +49,24 @@ internal sealed class MouseClickWatcher : IDisposable
     public void Dispose()
     {
         Stop();
+        GC.SuppressFinalize(this);
     }
 
     ~MouseClickWatcher() { Stop(); }
+
+    internal static bool IsInjectedMouseFlags(uint flags)
+    {
+        return (flags & (LlmhfInjected | LlmhfLowerIlInjected)) != 0;
+    }
+
+    internal static bool ExceedsDragThreshold(Point down, Point up, Size dragSize, uint monitorDpi)
+    {
+        uint effectiveDpi = monitorDpi < 96u ? 96u : monitorDpi;
+        int scaledFloor = (int)Math.Ceiling(8.0 * effectiveDpi / 96.0);
+        int limitX = Math.Max(dragSize.Width, scaledFloor);
+        int limitY = Math.Max(dragSize.Height, scaledFloor);
+        return Math.Abs(up.X - down.X) > limitX || Math.Abs(up.Y - down.Y) > limitY;
+    }
 
     private IntPtr OnMouseEvent(int code, IntPtr message, IntPtr data)
     {
@@ -51,21 +74,56 @@ internal sealed class MouseClickWatcher : IDisposable
         {
             if (code >= 0)
             {
-                if (message == new IntPtr(LeftButtonDown)) { downPoint = ReadPoint(data); hasDownPoint = true; onMouseInput(false, Point.Empty); }
-                else if (message == new IntPtr(LeftButtonUp))
+                var info = (MsllHookStruct)Marshal.PtrToStructure(data, typeof(MsllHookStruct));
+                if (!IsInjectedMouseFlags(info.Flags))
                 {
-                    Point point = ReadPoint(data);
-                    if (hasDownPoint && (Math.Abs(point.X - downPoint.X) > Math.Max(SystemInformation.DragSize.Width, 8) || Math.Abs(point.Y - downPoint.Y) > Math.Max(SystemInformation.DragSize.Height, 8))) hasDownPoint = false;
-                    else { hasDownPoint = false; onMouseInput(true, point); }
+                    var point = new Point(info.Point.X, info.Point.Y);
+                    if (message == new IntPtr(LeftButtonDown))
+                    {
+                        downPoint = point;
+                        hasDownPoint = true;
+                        onMouseInput(MouseInputKind.LeftDown, point);
+                    }
+                    else if (message == new IntPtr(LeftButtonUp))
+                    {
+                        bool dragged = hasDownPoint && ExceedsDragThreshold(downPoint, point, SystemInformation.DragSize, GetMonitorDpiAt(downPoint));
+                        hasDownPoint = false;
+                        if (!dragged) onMouseInput(MouseInputKind.LeftClick, point);
+                    }
+                    else if (message == new IntPtr(RightButtonDown))
+                    {
+                        hasDownPoint = false;
+                        onMouseInput(MouseInputKind.RightDown, point);
+                    }
+                    else if (message == new IntPtr(MiddleButtonDown) || message == new IntPtr(XButtonDown))
+                    {
+                        hasDownPoint = false;
+                        onMouseInput(MouseInputKind.OtherButtonDown, point);
+                    }
                 }
-                else if (message == new IntPtr(RightButtonDown) || message == new IntPtr(MiddleButtonDown) || message == new IntPtr(XButtonDown)) onMouseInput(false, Point.Empty);
             }
         }
         catch { }
         return CallNextHookEx(hook, code, message, data);
     }
 
-    private static Point ReadPoint(IntPtr data) { return new Point(Marshal.ReadInt32(data), Marshal.ReadInt32(data, sizeof(int))); }
+    private static uint GetMonitorDpiAt(Point physicalPoint)
+    {
+        try
+        {
+            IntPtr monitor = MonitorFromPoint(new NativePoint { X = physicalPoint.X, Y = physicalPoint.Y }, MonitorDefaultToNearest);
+            if (monitor != IntPtr.Zero)
+            {
+                uint dpiX;
+                uint dpiY;
+                if (GetDpiForMonitor(monitor, MdtEffectiveDpi, out dpiX, out dpiY) == 0 && dpiX >= 96u)
+                    return Math.Max(dpiX, dpiY);
+            }
+        }
+        catch (DllNotFoundException) { }
+        catch (EntryPointNotFoundException) { }
+        return 96u;
+    }
 
     internal static IntPtr RootWindowAt(Point point)
     {
@@ -75,7 +133,10 @@ internal sealed class MouseClickWatcher : IDisposable
     }
 
     internal static bool PointInWindow(IntPtr window, Point point)
-    { NativeRect r; return window != IntPtr.Zero && GetWindowRect(window, out r) && point.X >= r.Left && point.X < r.Right && point.Y >= r.Top && point.Y < r.Bottom; }
+    {
+        NativeRect r;
+        return window != IntPtr.Zero && GetWindowRect(window, out r) && point.X >= r.Left && point.X < r.Right && point.Y >= r.Top && point.Y < r.Bottom;
+    }
 
     internal static bool IsShellSurface(IntPtr window)
     {
@@ -92,14 +153,17 @@ internal sealed class MouseClickWatcher : IDisposable
             case "#32768":
             case "Progman":
                 return true;
-            case "WorkerW": return FindWindowEx(window, IntPtr.Zero, "SHELLDLL_DefView", null) != IntPtr.Zero;
+            case "WorkerW":
+                return FindWindowEx(window, IntPtr.Zero, "SHELLDLL_DefView", null) != IntPtr.Zero;
             default:
                 return false;
         }
     }
 
     internal static bool IsOwnProcessWindow(IntPtr window)
-    { return window != IntPtr.Zero && NativeKeyboard.GetWindowProcessId(window) == (uint)System.Diagnostics.Process.GetCurrentProcess().Id; }
+    {
+        return window != IntPtr.Zero && NativeKeyboard.GetWindowProcessId(window) == (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
+    }
 
     private delegate IntPtr HookCallback(int code, IntPtr message, IntPtr data);
 
@@ -109,6 +173,17 @@ internal sealed class MouseClickWatcher : IDisposable
         internal int X;
         internal int Y;
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MsllHookStruct
+    {
+        internal NativePoint Point;
+        internal uint MouseData;
+        internal uint Flags;
+        internal uint Time;
+        internal UIntPtr ExtraInfo;
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     private struct NativeRect { internal int Left; internal int Top; internal int Right; internal int Bottom; }
 
@@ -136,7 +211,18 @@ internal sealed class MouseClickWatcher : IDisposable
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern int GetClassName(IntPtr window, StringBuilder name, int capacity);
 
-    [DllImport("user32.dll", SetLastError = true)] private static extern int GetWindowLong(IntPtr window, int index);
-    [DllImport("user32.dll", SetLastError = true)] private static extern bool GetWindowRect(IntPtr window, out NativeRect rect);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string className, string title);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern int GetWindowLong(IntPtr window, int index);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetWindowRect(IntPtr window, out NativeRect rect);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string className, string title);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr MonitorFromPoint(NativePoint point, uint flags);
+
+    [DllImport("shcore.dll")]
+    private static extern int GetDpiForMonitor(IntPtr monitor, int dpiType, out uint dpiX, out uint dpiY);
 }
